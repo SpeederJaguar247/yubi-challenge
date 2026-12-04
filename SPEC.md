@@ -77,18 +77,18 @@ Non-bypassable wrapper enforcing:
 2. Run untuned formulas "as-is" against `NaiveMM` + the 4 adversarial bots; verify 100% `pytest` invariant pass rate.
 3. Run an automated **10-seed plateau grid sweep** across `(γ, β, Z_whale)`, select the flattest cross-seed Sharpe plateau (zero single-seed overfitting), and output benchmark tables for `SUBMISSION.md`.
 
-## The 6 Red-Team Counter-Patches (Missing details):
+## 7. The 6 Red-Team Counter-Patches (Missing details):
 1. Median Trade-Size Filter (> 1.0× median) before admitting trades into the Top-K LRU (blocks chaff flooding).
 2. Self-Impact Separate Buffer (tracking your own fills separately to measure your own price impact & front-runners without poisoning the external LRU).
 
- ## Clone Symmetry-Breaking ("First-Out-of-the-Bunker"):
+ ## 8. Clone Symmetry-Breaking ("First-Out-of-the-Bunker"):
 1. If |q| < 0.2 * Q_max after a crowd freeze, cut BUNKER cooldown in half and re-enter early with a 1-unit wide scout to capture uncontested spreads.
 
- ## Exact Self-Calibrating Formulas (Replacing Remaining Priors):
+ ## 9. Exact Self-Calibrating Formulas (Replacing Remaining Priors):
 1. N = p95_sweep_levels + 1 (ladder depth).
 2. Deadband > 1.5 × EMA(|ΔP_micro|) (Roll bounce filter).
 3. 10-tick drift pause > 2.0 × √10 × q_avg (binomial 2σ bound).
 4. T_unwind = 2.0 × |q| × τ_fill (empirical fill-horizon flattening).
 
- ## Yubi-Specific Submission Metadata (SUBMISSION.md Requirements):
+ ## 10. Yubi-Specific Submission Metadata (SUBMISSION.md Requirements):
 1. Strict 800-word cap, 8 mandatory headers (including Section 8: AI Assistance Audit Log documenting at least one AI flaw/magic-number bug you diagnosed and fixed), and pinned requirements.txt / pyproject.toml.

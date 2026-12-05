@@ -167,7 +167,7 @@ Per-tick event order (fixed):
   - Before sigma_pnl is valid (during WARMUP), only the fee term applies.
 - On trip: cancel all -> passive flatten at touch -> IOC flatten only if inventory-velocity
   or time-to-end requires. Quoting resumes only when flat AND W ticks have passed;
-  Peak is then reset to current equity. (OPEN DECISION: confirm reset-peak behavior.)
+  Peak is then reset to current equity. (Decision: reset Peak to current equity once flat and W ticks have passed; re-enter via WARMUP mode.)
 
 ## 17. Feature Tiers (build order and cut order)
 - **Tier A (must ship):** AS quoting + edge-gating, winsorized microprice, WARMUP, Welford + LRU

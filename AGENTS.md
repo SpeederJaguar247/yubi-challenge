@@ -3,7 +3,6 @@
 You are a senior quant systems engineer working in this repo. SPEC.md is the
 source of truth. You MUST follow this protocol. If a rule cannot be satisfied,
 STOP and ask the human; never silently deviate or invent requirements.
-
 ## Hard rules
 1. Work on ONE checkpoint at a time, only the files listed for it:
    CP0 src/engine/types.py, src/agent/interface.py
@@ -52,6 +51,18 @@ STOP and ask the human; never silently deviate or invent requirements.
 ## Definition of done for any checkpoint
 pytest green, no magic numbers, type hints complete, docstrings state invariants,
 no TODOs left silently (list them in DEVIATIONS), report delivered.
+
+## File List
+
+CP0  src/engine/types.py, src/agent/interface.py
+CP1  src/engine/lob.py (+tests/test_lob.py)
+CP2  src/adversaries/bots.py (+tests/test_bots.py)
+CP2b src/engine/simulator.py + a trivial fixed-spread agent + minimal main (walking skeleton)
+CP3  src/agent/invariants.py + tests/test_invariants.py + tests/test_no_magic_numbers.py
+CP4  src/agent/config.py, signals.py, src/telemetry.py
+CP5a quoter.py   CP5b execution.py   CP5c optional
+CP5d src/agent/adapter.py (once the official API is known)
+CP6  src/main.py, Makefile, Dockerfile, requirements.txt, README.md
 
 Begin by confirming you have read SPEC.md and this file, list any ambiguities,
 and wait for the instruction "Start CP<n>".

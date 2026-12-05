@@ -77,7 +77,7 @@ Non-bypassable wrapper enforcing:
 2. Run untuned formulas "as-is" against `NaiveMM` + the 4 adversarial bots; verify 100% `pytest` invariant pass rate.
 3. Run an automated **10-seed plateau grid sweep** across `(γ, β, Z_whale)`, select the flattest cross-seed Sharpe plateau (zero single-seed overfitting), and output benchmark tables for `SUBMISSION.md`.
 
-## 7. The 6 Red-Team Counter-Patches (Missing details):
+## 7. The 6 Red-Team Counter-Patches:
 1. Median Trade-Size Filter (> 1.0× median) before admitting trades into the Top-K LRU (blocks chaff flooding).
 2. Self-Impact Separate Buffer (tracking your own fills separately to measure your own price impact & front-runners without poisoning the external LRU).
 

@@ -1,8 +1,11 @@
 """
 src/engine/lob.py -- FIFO limit order book with partial fills, GTC/IOC,
-integer-tick indexing, cancel-newest STP, in-place size reduction, and depth view.
+integer-tick indexing, integer-lot quantities, cancel-newest STP,
+in-place size reduction, and depth view.
 
-FROZEN HARNESS INTERFACE (CP1 v1.1).
+FROZEN HARNESS INTERFACE (CP1 v1.2).
+  - Duplicate order_id is rejected while the order is live on the book;
+    once fully filled or canceled, the order_id is removed from _live.
 """
 
 from __future__ import annotations
@@ -11,9 +14,10 @@ from bisect import insort
 from copy import copy
 from dataclasses import dataclass
 from enum import Enum, auto
+import math
 from typing import Callable, Dict, List, Tuple
 
-_TICK_EPS = 1e-9  # float tolerance for on-tick validation only
+_QTY_EPS = 1e-9  # float tolerance for integer-lot validation
 
 
 class Side(Enum):
@@ -61,10 +65,9 @@ class TradePrint:
 
 class LimitOrderBook:
     def __init__(self, tick_size: float) -> None:
-        if tick_size <= 0:
-            raise ValueError("tick_size must be positive")
+        if not math.isfinite(tick_size) or tick_size <= 0.0:
+            raise ValueError("tick_size must be finite and positive")
         self.tick_size = float(tick_size)
-        # Integer tick keys eliminate floating-point level fragmentation
         self._bids: Dict[int, List[Order]] = {}
         self._asks: Dict[int, List[Order]] = {}
         self._bid_ticks: List[int] = []  # negated integer ticks, ascending (best first)
@@ -73,25 +76,32 @@ class LimitOrderBook:
         self._trade_prints: List[TradePrint] = []
 
     def _to_tick(self, price: float) -> int:
-        k = price / self.tick_size
-        k_int = int(round(k))
-        if abs(k - k_int) >= _TICK_EPS:
+        if not math.isfinite(price) or price <= 0.0:
+            raise ValueError(f"price {price} must be finite and positive")
+        k_int = int(round(price / self.tick_size))
+        if k_int <= 0 or abs(price - k_int * self.tick_size) > (self.tick_size * 1e-6):
             raise ValueError(f"price {price} off tick {self.tick_size}")
         return k_int
 
     def _to_price(self, tick_idx: int) -> float:
         return round(tick_idx * self.tick_size, 10)
 
+    def _validate_int_qty(self, qty: float) -> float:
+        if not math.isfinite(qty) or qty <= 0.0:
+            raise ValueError("qty must be finite and positive")
+        q_int = round(qty)
+        if q_int <= 0 or abs(qty - q_int) > _QTY_EPS:
+            raise ValueError(f"qty {qty} must be a positive integer lot")
+        return float(q_int)
+
     # ------------------------------------------------------------------
     def submit(self, order: Order) -> List[FillEvent]:
         limit_tick = self._to_tick(order.price)
-        if order.qty <= 0:
-            raise ValueError("qty must be positive")
+        remaining = self._validate_int_qty(order.qty)
         if order.order_id in self._live:
-            raise ValueError(f"duplicate order_id {order.order_id}")
+            raise ValueError(f"duplicate live order_id {order.order_id}")
 
         fills: List[FillEvent] = []
-        remaining = float(order.qty)
         if order.side is Side.BUY:
             remaining, stp_triggered = self._walk(
                 order, limit_tick, self._asks, self._ask_ticks,
@@ -105,7 +115,6 @@ class LimitOrderBook:
                 remaining, fills,
             )
 
-        # Cancel-newest STP: never rest remainder if own resting order was encountered
         if not stp_triggered and remaining > 0.0 and order.order_type is OrderType.GTC:
             self._rest(order, limit_tick, remaining)
         return fills
@@ -133,7 +142,6 @@ class LimitOrderBook:
             while remaining > 0.0 and j < len(queue):
                 resting = queue[j]
                 if resting.agent_id == order.agent_id:
-                    # Cancel-newest STP: stop matching & discard aggressor remainder
                     stp_triggered = True
                     remaining = 0.0
                     break
@@ -209,11 +217,14 @@ class LimitOrderBook:
         return True
 
     def reduce(self, order_id: int, new_qty: float) -> bool:
-        """Trim resting order quantity strictly downward while preserving FIFO priority."""
+        """Trim resting order quantity strictly downward (integer lots) while preserving FIFO priority."""
         order = self._live.get(order_id)
-        if order is None or new_qty <= 0.0 or new_qty >= order.qty:
+        if order is None:
             return False
-        order.qty = float(new_qty)
+        validated_new = self._validate_int_qty(new_qty)
+        if validated_new >= order.qty:
+            return False
+        order.qty = validated_new
         return True
 
     # ------------------------------------------------------------------

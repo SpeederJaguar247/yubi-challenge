@@ -1,7 +1,8 @@
-"""Shared contract. Prices are integer ticks, quantities are integer lots.
+"""Agent-facing contract (CP0 rev 2). Prices are integer ticks, quantities integer lots.
 
-Order ids are chosen by the submitter and are unique PER OWNER. The engine keys
-orders by (owner, oid). Cancel/Amend always apply to the submitting owner's order.
+The simulator/adapter converts engine floats (src/engine/lob.py) to these types at the
+boundary. Field names for Fill mirror lob.FillEvent. Order ids are global, issued by the
+simulator's id allocator, so Cancel/Amend need no owner field.
 """
 from __future__ import annotations
 
@@ -23,22 +24,22 @@ class TIF(IntEnum):
 @dataclass(frozen=True, slots=True)
 class ExchangeParams:
     """Declared exchange inputs (SPEC §12). Injected, never hardcoded in logic."""
+    tick_size: float
     fee_ticks: float      # fee per unit filled, expressed in ticks
-    q_max: int            # absolute inventory limit, in lots
-    lot_size: int         # minimum quantity increment
-    horizon_ticks: int    # round length T
-    book_depth: int       # number of levels published in a Snapshot
+    q_max: int
+    lot_size: int
+    horizon_ticks: int
+    book_depth: int
 
 
 @dataclass(frozen=True, slots=True)
 class Order:
     oid: int
-    owner: int
     side: Side
     price: int            # integer ticks
     qty: int              # integer lots, > 0
     tif: TIF
-    ts: int               # tick at which the order was submitted
+    ts: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,11 +47,11 @@ class Fill:
     tick: int
     price: int
     qty: int
-    taker_side: Side
-    maker_owner: int
-    taker_owner: int
-    maker_oid: int
-    taker_oid: int
+    aggressor_side: Side
+    aggressor_order_id: int
+    resting_order_id: int
+    buyer_id: int
+    seller_id: int
 
 
 @dataclass(frozen=True, slots=True)

@@ -53,6 +53,15 @@ class Fill:
     buyer_id: int
     seller_id: int
 
+@dataclass(frozen=True, slots=True)
+class Print:
+    """Public trade print (mirrors lob.TradePrint). Prices in integer ticks."""
+    tick: int
+    price: int
+    qty: int
+    aggressor_side: Side
+    buyer_id: int
+    seller_id: int
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:

@@ -92,3 +92,111 @@ Non-bypassable wrapper enforcing:
 
  ## 10. Yubi-Specific Submission Metadata (SUBMISSION.md Requirements):
 1. Strict 800-word cap, 8 mandatory headers (including Section 8: AI Assistance Audit Log documenting at least one AI flaw/magic-number bug you diagnosed and fixed), and pinned requirements.txt / pyproject.toml.
+
+---
+# SPEC ADDENDUM v1.1 (appended after ## 10; supersedes any conflicting earlier text)
+
+## 11. Simulation Contract (src/engine/simulator.py)
+Add `src/engine/simulator.py`, `src/engine/types.py`, `src/agent/interface.py`, `src/agent/adapter.py`.
+The simulator is a LOCAL TEST HARNESS. The agent talks only to the `Agent` protocol
+(`on_tick(snapshot, fills) -> actions`). `adapter.py` maps the official tournament API
+onto that protocol, so the strategy code never changes.
+
+Per-tick event order (fixed):
+1. Bots generate actions against the current book.
+2. All actions arriving this tick (bots + agent orders submitted last tick) are put in a
+   seeded random permutation, then processed in that order by the matching engine
+   (arrival order = FIFO tie-break).
+3. Trade prints and book updates are published.
+4. Agent receives (snapshot, its fills, public prints) and returns actions.
+5. Agent actions arrive next tick (1-tick latency). "0ms cancel" means same-tick cancel.
+- Latent fair value: seeded random-walk with jumps, parameters in `SimParams` (input).
+- A round is `T` ticks (input). Positions are marked to mid at close. Fees are charged per fill.
+- ONE seeded `numpy.random.Generator` per run, spawned per component. No wall clock, no
+  global RNG. The telemetry thread never touches simulator state.
+
+## 12. Constants Policy
+- `ExchangeParams` (frozen dataclass: tick_size, fee, q_max, lot_size, T) is built in
+  `main.py` (or the adapter) and injected downward. These are declared inputs, not magic numbers.
+- Every spec-given constant (WARMUP=25, 90th/95th pct, Z=2.5, 80%, K in [3,10], ±8%, ±3%,
+  1.5, 2.0, 0.25, 85%, 0.2) is a named field in `config.py` tagged `# SOURCE: SPEC §x`.
+- Market-specific thresholds are DERIVED online after WARMUP (tag `# DERIVED: <stat>`).
+- No bare numeric literal outside `config.py` except 0, 1, -1.
+  Enforced by `tests/test_no_magic_numbers.py` (AST scan).
+- Prices are integer ticks and quantities are integer lots everywhere.
+- Undefined constants removed: `Buffer` in Spread_min = rolling median of 3-tick adverse
+  markout (DERIVED); drawdown threshold per §16.
+
+## 13. Definitions
+- **VPIN (executed):** bucket volume V_b = rolling median external trade size (EMA-updated).
+  Trades are classified by aggressor side. Per completed bucket,
+  imbalance = |V_buy − V_sell| / V_b, smoothed by EMA (no fixed window).
+  Spike = imbalance_ema > mu + Z_spike * sigma, with mu, sigma from Welford over the EMA series.
+  `Z_spike` is a config field (SOURCE: SPEC §3.4, default 2.5).
+- **EdgeFraction (used in place of "Kelly"):**
+  net_edge = side * (P_mid − Stale_Price) − (2*fee + tick_size), where side=+1 buys, −1 sells.
+  If net_edge <= 0 then NO snipe.
+  Else f = net_edge / (net_edge + sigma_tick), in [0,1). sigma_tick = rolling per-tick mid std.
+  In §4, "Kelly" means this f. Snipe size = min(Stale_Qty, 0.25 * f * Q_avail).
+- **Expected markout (per toxicity class):** online mean of 3-tick signed markout per
+  counterparty signature class (benign / neutral / toxic), updated via Welford.
+- **OTR** = (place + cancel + amend messages) / max(1, fills).
+
+## 14. Quoting Model (Avellaneda-Stoikov, explicit)
+- Reservation price: r = s − q * gamma * sigma^2 * (T − t)
+- Half-spread: delta = 0.5 * gamma * sigma^2 * (T − t) + (1/gamma) * ln(1 + gamma/k)
+- k (order-arrival intensity decay) is estimated online from the fill rate vs. quote
+  distance (regression or EMA). sigma is the rolling per-tick vol.
+- Final quotes: bid = floor_tick(r − delta), ask = ceil_tick(r + delta).
+  Clamp so ask − bid >= Spread_min = 2*fee + tick_size + Buffer (Buffer per §12).
+- **Edge-gating (core profit rule):** quote a side only if
+  expected_edge = half_spread − expected_markout(class) − fee > 0.
+  This replaces ad-hoc thresholds. When no side qualifies, the agent does not quote that side.
+- WARMUP: first WARMUP ticks use 1-unit quotes, 1 tick wide, until rolling stats are valid.
+
+## 15. Ladder Sizing Invariants
+- Sum of resting size on each side <= Q_avail = max(0, Q_max − |q|) AFTER integer rounding
+  (largest-remainder method on the weights w_i), so a full fill of every rung can never breach Q_max.
+- On each fill, Q_avail is recomputed and surplus rungs are trimmed in place (queue priority preserved).
+
+## 16. Drawdown Kill-Switch
+- Trip when Equity_t < Peak_equity − max(Z_dd * sigma_pnl * sqrt(W), 2 * fee * Q_max)
+  - Equity_t = Cash + q * P_mid (MTM, never raw cash).
+  - sigma_pnl = Welford std of per-tick MTM PnL. W = WARMUP (config field). Z_dd is a
+    config field tagged SOURCE (SPEC §5; value chosen by Master).
+  - Before sigma_pnl is valid (during WARMUP), only the fee term applies.
+- On trip: cancel all -> passive flatten at touch -> IOC flatten only if inventory-velocity
+  or time-to-end requires. Quoting resumes only when flat AND W ticks have passed;
+  Peak is then reset to current equity. (OPEN DECISION: confirm reset-peak behavior.)
+
+## 17. Feature Tiers (build order and cut order)
+- **Tier A (must ship):** AS quoting + edge-gating, winsorized microprice, WARMUP, Welford + LRU
+  + whale bypass, markout classification, 3-mode state machine, hysteresis, terminal flattening,
+  invariants shield + kill-switch.
+- **Tier B (should ship):** toxicity ladder + conveyor + cascade tripwire, inventory-velocity
+  brake, first-out-of-the-bunker.
+- **Tier C (stretch, cut first):** IOC sniping of frozen rivals, OTR crowd-sourcing, penalty recovery, gc.
+- Checkpoint 5 splits into 5a quoter (Tier A), 5b execution (Tier A/B), 5c (Tier C, optional).
+- If a feature depends on data the official exchange does not expose (counterparty ID,
+  queue position, penalty events), it degrades gracefully to a proxy or is disabled by config.
+
+## 18. Additional Invariant Tests
+FIFO priority; quantity conservation across partial fills; book never crossed after matching;
+self-trade prevention (LOB and agent); cash/inventory ledger reconciles to fill log;
+kill-switch trip and recovery sequence; determinism (same seed => identical telemetry);
+seeded fuzz (>= N random action streams, 0 breaches); no-magic-numbers AST test;
+SUBMISSION.md word count <= 800 with all 8 headers.
+
+## 19. Benchmark Table (SUBMISSION.md §6)
+Per seed, agent vs NaiveMM on the SAME seed (paired):
+Net MTM PnL (post-fee) | Sharpe = mean(per-tick PnL)/std(per-tick PnL) * sqrt(T) |
+Max Drawdown | Invariant breaches (must be 0) | OTR | p50/p99 per-tick latency.
+Headline score = MEDIAN across 10 seeds (also report min and IQR). The plateau sweep over
+(gamma, beta, Z_whale) selects the parameter set whose median-Sharpe surface is flattest
+(lowest local variance across neighbors), not the single best cell.
+Latency is reported, not asserted in CI.
+
+## 20. Dependency & Packaging
+`requirements.txt` with `==` pins; Docker base `python:3.11.<patch>-slim` pinned exactly;
+`make run` fails fast if installed versions drift from the pins. Fix §7 heading
+("6 patches") to list all six or rename it.

@@ -1,10 +1,11 @@
-"""CP1 unit & invariant tests: FIFO, partial fills, IOC/GTC, integer ticks, STP, reduce, depth, fuzz."""
+"""CP1 unit & invariant tests: FIFO, partial fills, IOC/GTC, integer ticks/lots, STP, reduce, depth, fuzz."""
+import math
 import numpy as np
 import pytest
 
 from src.engine.lob import LimitOrderBook, Order, Side, OrderType
 
-TICK = 1.0  # test fixture tick size; production value is injected
+TICK = 1.0
 
 
 def book(tick: float = TICK) -> LimitOrderBook:
@@ -49,7 +50,7 @@ def test_partial_fill_then_completion_does_not_mutate_caller():
     caller_order = o(2, 1, Side.BUY, OrderType.GTC, 100, 3)
     fills = b.submit(caller_order)
     assert len(fills) == 1 and fills[0].qty == 1.0
-    assert caller_order.qty == 3.0  # caller object untouched
+    assert caller_order.qty == 3.0
     assert b.top_of_book() == (100.0, 0.0, 2.0, 0.0)
     fills2 = b.submit(o(3, 8, Side.SELL, OrderType.IOC, 100, 5))
     assert [f.qty for f in fills2] == [2.0]
@@ -79,22 +80,39 @@ def test_gtc_rest_and_cancel():
     assert b.top_of_book() == (0.0, 0.0, 0.0, 0.0)
 
 
-def test_off_tick_rejected():
-    b = book()
+def test_validation_rejects_bad_inputs():
     with pytest.raises(ValueError):
-        b.submit(o(1, 1, Side.BUY, OrderType.GTC, 100.5, 1))
+        LimitOrderBook(math.nan)
+    with pytest.raises(ValueError):
+        LimitOrderBook(math.inf)
+    b = book()
+    for bad_px in (100.5, 0.0, -5.0, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError):
+            b.submit(o(1, 1, Side.BUY, OrderType.GTC, bad_px, 1))
+    for bad_qty in (0.0, -1.0, 1.5, 1e-10, math.nan, math.inf):
+        with pytest.raises(ValueError):
+            b.submit(o(1, 1, Side.BUY, OrderType.GTC, 100.0, bad_qty))
+    b.submit(o(1, 1, Side.BUY, OrderType.GTC, 100.0, 3))
+    for bad_red in (math.nan, math.inf, 0.0, -1.0, 1.5, 1e-10):
+        with pytest.raises(ValueError):
+            b.reduce(1, bad_red)
+    assert b.reduce(1, 3.0) is False
+    assert b.reduce(1, 4.0) is False
 
 
-def test_float_tick_precision_no_level_split():
+def test_large_price_and_float_tick_precision():
     b = book(0.01)
-    # 0.1 + 0.2 == 0.30000000000000004 in IEEE 754 float
-    b.submit(o(1, 1, Side.BUY, OrderType.GTC, 0.30, 2))
-    b.submit(o(2, 2, Side.BUY, OrderType.GTC, 0.10 + 0.20, 3))
-    assert b.top_of_book() == (0.30, 0.0, 5.0, 0.0)
+    b.submit(o(1, 1, Side.BUY, OrderType.GTC, 1_000_000.00, 2))
+    b.submit(o(2, 2, Side.BUY, OrderType.GTC, 1_000_000.01, 3))
+    assert b.top_of_book() == (1_000_000.01, 0.0, 3.0, 0.0)
+
+    b2 = book(0.01)
+    b2.submit(o(1, 1, Side.BUY, OrderType.GTC, 0.30, 2))
+    b2.submit(o(2, 2, Side.BUY, OrderType.GTC, 0.10 + 0.20, 3))
+    assert b2.top_of_book() == (0.30, 0.0, 5.0, 0.0)
 
 
 def test_stp_prevents_crossed_book():
-    """Own ask at 100, rival ask at 101, own GTC buy at 101 -> stops at 100, never crosses."""
     b = book()
     b.submit(o(1, 0, Side.SELL, OrderType.GTC, 100, 1))
     b.submit(o(2, 9, Side.SELL, OrderType.GTC, 101, 2))
@@ -102,7 +120,7 @@ def test_stp_prevents_crossed_book():
     assert fills == []
     best_bid, best_ask, _, _ = b.top_of_book()
     assert best_bid == 0.0
-    assert best_ask == 100.0  # book never crossed
+    assert best_ask == 100.0
 
 
 def test_reduce_preserves_fifo_priority():
@@ -110,8 +128,6 @@ def test_reduce_preserves_fifo_priority():
     b.submit(o(1, 9, Side.SELL, OrderType.GTC, 100, 5))
     b.submit(o(2, 8, Side.SELL, OrderType.GTC, 100, 5))
     assert b.reduce(1, 2) is True
-    assert b.reduce(1, 5) is False  # cannot increase or keep equal
-    assert b.reduce(1, 0) is False  # cannot reduce to zero
     assert b.reduce(999, 1) is False
     fills = b.submit(o(3, 1, Side.BUY, OrderType.IOC, 100, 4))
     assert [(f.resting_order_id, f.qty) for f in fills] == [(1, 2.0), (2, 2.0)]
@@ -142,10 +158,10 @@ def test_trade_prints_drain_with_aggressor_side():
 def test_seeded_fuzz_invariants_never_crossed_and_qty_conserved():
     rng = np.random.default_rng(42)
     b = book(0.5)
-    submitted_gtc_qty = 0.0
-    filled_qty = 0.0
-    canceled_qty = 0.0
-    live_orders: dict[int, tuple[int, float]] = {}
+    rested_total = 0.0
+    resting_filled = 0.0
+    canceled_total = 0.0
+    live_orders: dict[int, float] = {}
 
     for step in range(1, 501):
         action = rng.choice(["submit", "submit", "cancel", "reduce"])
@@ -156,41 +172,35 @@ def test_seeded_fuzz_invariants_never_crossed_and_qty_conserved():
             px = float(rng.integers(190, 211)) * 0.5
             qty = float(rng.integers(1, 6))
             fills = b.submit(o(step, agent, side, otype, px, qty, tick=step))
-            step_filled = sum(f.qty for f in fills)
-            filled_qty += step_filled
             for f in fills:
-                if f.resting_order_id in live_orders:
-                    ag, rem = live_orders[f.resting_order_id]
-                    rem -= f.qty
-                    if rem <= 0:
-                        del live_orders[f.resting_order_id]
-                    else:
-                        live_orders[f.resting_order_id] = (ag, rem)
-            if otype is OrderType.GTC:
-                # Reconcile actual resting quantity from book state
-                if step in b._live:
-                    actual_rested = b._live[step].qty
-                    submitted_gtc_qty += step_filled + actual_rested
-                    live_orders[step] = (agent, actual_rested)
+                resting_filled += f.qty
+                rem = live_orders[f.resting_order_id] - f.qty
+                if rem <= 0.0:
+                    del live_orders[f.resting_order_id]
+                else:
+                    live_orders[f.resting_order_id] = rem
+            if otype is OrderType.GTC and step in b._live:
+                actual_rested = b._live[step].qty
+                rested_total += actual_rested
+                live_orders[step] = actual_rested
         elif action == "cancel":
             oid = int(rng.choice(list(live_orders.keys())))
-            _, rem = live_orders.pop(oid)
+            rem = live_orders.pop(oid)
             assert b.cancel(oid) is True
-            canceled_qty += rem
+            canceled_total += rem
         else:
             oid = int(rng.choice(list(live_orders.keys())))
-            ag, rem = live_orders[oid]
+            rem = live_orders[oid]
             if rem > 1.0:
                 new_q = rem - 1.0
                 assert b.reduce(oid, new_q) is True
-                live_orders[oid] = (ag, new_q)
-                canceled_qty += 1.0
+                live_orders[oid] = new_q
+                canceled_total += 1.0
 
-        # Invariant 1: Book is NEVER crossed
         bid, ask, _, _ = b.top_of_book()
         if bid > 0.0 and ask > 0.0:
             assert bid < ask, f"Crossed book at step {step}: bid={bid}, ask={ask}"
 
-        # Invariant 2: Exact quantity conservation
         resting_now = sum(ord_obj.qty for ord_obj in b._live.values())
-        assert abs((submitted_gtc_qty - filled_qty - canceled_qty) - resting_now) < 1e-9
+        assert abs((rested_total - resting_filled - canceled_total) - resting_now) < 1e-9
+

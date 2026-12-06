@@ -32,7 +32,7 @@ from enum import Enum, auto
 from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 from src.agent.interface import Agent
-from src.engine.types import Action, Amend, Cancel, Fill, Order, Place, Side, Snapshot, TIF
+from src.engine.types import Action, Amend, Cancel, Fill, Order, Place, Print, Side, Snapshot, TIF
 
 _PAIR = 1 + 1  # arithmetic identity used for midpoints; not a tunable
 

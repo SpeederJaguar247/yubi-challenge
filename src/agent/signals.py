@@ -200,6 +200,8 @@ class SignalEngine:
 
         self.last_mid: Optional[float] = None
         self.last_microprice: Optional[float] = None
+        self._held_mid_streak: int = 0
+        self._held_mid_spread_threshold: Optional[float] = None
 
     @property
     def warmup(self) -> bool:
@@ -232,12 +234,21 @@ class SignalEngine:
         return max(self.config.k_min, min(self.config.k_max, count))
 
     def update_mid(self, mid: float) -> float:
+        """Winsorize volatility returns while retaining raw price changes for PnL."""
         finite = float(mid)
         self.mid_welford.update(finite)
         if self.last_mid is not None:
-            diff = finite - self.last_mid
-            self.return_welford.update(diff)
-            self.pnl_welford.update(diff)
+            raw_diff = finite - self.last_mid
+            if self.return_welford.n >= self.config.k_min:
+                cap = max(
+                    self.config.min_sigma_ticks,
+                    self.config.z_spike * self.sigma,
+                )
+                clipped_diff = max(-cap, min(cap, raw_diff))
+            else:
+                clipped_diff = raw_diff
+            self.return_welford.update(clipped_diff)
+            self.pnl_welford.update(raw_diff)
         self.last_mid = finite
         return finite
 
@@ -313,15 +324,44 @@ class SignalEngine:
             self._rival_msgs_window = 0
             self._rival_fills_window = 0
     def process_snapshot(self, snapshot: Snapshot) -> Optional[float]:
+        """Hold abnormal-spread mids for at most the configured markout horizon."""
         # Save pre-trade mid before updating with post-trade snapshot
         if self.last_mid is not None:
             self.pre_trade_mid = self.last_mid
+        prior_noise_floor = self.noise_floor
         microprice = self.winsorized_microprice(snapshot)
         self._update_depth_depletion(snapshot)
         if snapshot.bid_px and snapshot.ask_px:
-            mid = self.update_mid(
-                float(snapshot.bid_px[0] + snapshot.ask_px[0]) * self.config.half_f
+            spread_now = snapshot.ask_px[0] - snapshot.bid_px[0]
+            max_normal_spread = self.config.z_spike * max(
+                float(1),
+                prior_noise_floor,
+            )
+            if (
+                self._held_mid_streak > 0
+                and self._held_mid_spread_threshold is not None
+            ):
+                max_normal_spread = self._held_mid_spread_threshold
+            is_abnormal = (
+                self.last_mid is not None
+                and float(spread_now) > max_normal_spread
+            )
+            if (
+                is_abnormal
+                and self._held_mid_streak < self.config.markout_horizon
+            ):
+                if self._held_mid_streak == 0:
+                    self._held_mid_spread_threshold = max_normal_spread
+                self._held_mid_streak += 1
+                mid = self.last_mid
+            else:
+                self._held_mid_streak = 0
+                self._held_mid_spread_threshold = None
+                raw_mid = (
+                    float(snapshot.bid_px[0] + snapshot.ask_px[0])
+                    * self.config.half_f
                 )
+                mid = self.update_mid(raw_mid)
             if self.pre_trade_mid is None:
                 self.pre_trade_mid = mid
             self._update_rival_freeze_detector(snapshot, mid)

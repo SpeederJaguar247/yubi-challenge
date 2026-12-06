@@ -66,6 +66,7 @@ class ExecutionEngine:
         )
         self._message_count = 0
         self._fill_count = 0
+        self._prev_micro: float | None = None
 
     def on_tick(
         self,
@@ -76,7 +77,11 @@ class ExecutionEngine:
         if self.shield is None:
             raise RuntimeError("ExecutionEngine must be connected to its InvariantShield")
 
+        prev_micro = self._prev_micro
         self.signals.on_tick(snap, public_prints, own_fills)
+        micro = self.signals.last_microprice
+        if micro is not None:
+            self._prev_micro = micro
         self._sync_orders()
         self._record_fills(own_fills)
 
@@ -87,7 +92,7 @@ class ExecutionEngine:
         if self.shield.halted:
             if self._orders:
                 return actions
-            action = self._terminal_ioc(snap, inventory)
+            action = self._terminal_ioc(snap, inventory, micro)
             if action is not None:
                 actions.append(action)
             self._message_count += len(actions)
@@ -106,7 +111,7 @@ class ExecutionEngine:
             if self._cancel_orders(actions):
                 self._message_count += len(actions)
                 return actions
-            action = self._terminal_ioc(snap, inventory)
+            action = self._terminal_ioc(snap, inventory, micro)
             if action is not None:
                 actions.append(action)
             self._message_count += len(actions)
@@ -138,6 +143,7 @@ class ExecutionEngine:
             reentry_active=reentry_active,
             pause_bid=pause_bid,
             pause_ask=pause_ask,
+            prev_micro=prev_micro,
         )
         if plan.snipe_side is not None and plan.snipe_qty > 0:
             action = self._place(
@@ -155,8 +161,33 @@ class ExecutionEngine:
         self._reconcile_side(
             Side.ASK, plan.ask_rungs, plan.deadband_ticks, snap, actions
         )
+        actions = self._protect_terminal_ioc_budget(actions)
         self._message_count += len(actions)
         return actions
+
+    def _protect_terminal_ioc_budget(
+        self,
+        actions: List[Action],
+    ) -> List[Action]:
+        """Reserve OTR capacity for outstanding cancels and one terminal flatten IOC."""
+        if self.shield is None:
+            raise RuntimeError("ExecutionEngine must be connected to its InvariantShield")
+        capacity = self.config.otr_max * max(1, self.shield._fill_events)
+        remaining = max(0, math.floor(capacity - self.shield._msgs))
+        live_orders = self.shield.live_orders()
+        placement_budget = max(0, remaining - len(live_orders) - 1)
+        protected: List[Action] = []
+        for action in actions:
+            if isinstance(action, Cancel):
+                if action.oid in live_orders:
+                    protected.append(action)
+                continue
+            if isinstance(action, Place):
+                cost = 1 if action.order.tif is TIF.IOC else 1 + 1
+                if placement_budget >= cost:
+                    protected.append(action)
+                    placement_budget -= cost
+        return protected
 
     def _record_fills(self, own_fills: Sequence[Fill]) -> None:
         for fill in own_fills:
@@ -268,19 +299,29 @@ class ExecutionEngine:
             self.signals.register_resting_order(oid, side, price, qty, snap)
         return Place(order)
 
-    def _terminal_ioc(self, snap: Snapshot, inventory: int) -> Place | None:
-        if inventory > 0 and snap.bid_px:
+    def _terminal_ioc(
+        self,
+        snap: Snapshot,
+        inventory: int,
+        micro: float | None,
+    ) -> Place | None:
+        """Flatten current inventory with an IOC limit bounded around microprice."""
+        if micro is None:
+            return None
+        if inventory > 0:
             qty = inventory - inventory % self.exchange.lot_size
-            if qty > 0:
+            limit_px = math.ceil(micro - self.config.flatten_slippage_ticks)
+            if qty > 0 and limit_px > 0:
                 return self._place(
-                    Side.ASK, snap.bid_px[-1], qty, TIF.IOC, snap
+                    Side.ASK, limit_px, qty, TIF.IOC, snap
                 )
-        elif inventory < 0 and snap.ask_px:
+        elif inventory < 0:
             short_qty = -inventory
             qty = short_qty - short_qty % self.exchange.lot_size
-            if qty > 0:
+            limit_px = math.floor(micro + self.config.flatten_slippage_ticks)
+            if qty > 0 and limit_px > 0:
                 return self._place(
-                    Side.BID, snap.ask_px[-1], qty, TIF.IOC, snap
+                    Side.BID, limit_px, qty, TIF.IOC, snap
                 )
         return None
 

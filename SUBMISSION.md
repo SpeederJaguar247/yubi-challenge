@@ -3,7 +3,7 @@
 - **Name:** Shantanu Khare
 - **Roll Number:** 23BRS1301
 - **Problem:** Problem 3 – Adversarial Market-Making Agent
-- **Repository URL:** https://github.com
+- **Repository URL:** https://github.com/SpeederJaguar247/yubi-challenge-mm
 - **Commit SHA:** `HEAD` (verified via `git rev-parse HEAD` at submission)
 
 ---

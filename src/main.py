@@ -105,7 +105,7 @@ def _run_paired_seed(
     ring = TelemetryRing(capacity=config.ring_capacity)
 
     def make_our_agent(e: ExchangeParams, ids: Callable[[], int], rng: np.random.Generator):
-        shielded = build_shielded_agent(e, ids, rng, owner_id=0, config=config, telemetry=ring)
+        shielded = build_shielded_agent(e, ids, rng, owner_id=0, config=config)
 
         class TimedWrapper:
             owner_id = 0

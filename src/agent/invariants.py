@@ -351,7 +351,12 @@ class InvariantShield:
             return self._drop("malformed")
         if o.oid in self._live:
             return self._drop("duplicate_oid")
-        if not (halted and o.tif is TIF.IOC) and self._otr_exceeded():
+        is_reduce_ioc = (
+            o.tif is TIF.IOC
+            and ((self._q > 0 and o.side is Side.ASK and o.qty <= self._q)
+                 or (self._q < 0 and o.side is Side.BID and o.qty <= -self._q))
+        )
+        if not is_reduce_ioc and self._otr_exceeded():
             return self._drop("otr")
         if o.tif is TIF.GTC:
             if o.side is Side.BID and snap.ask_px and o.price >= snap.ask_px[0]:

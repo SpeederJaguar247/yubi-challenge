@@ -5,7 +5,7 @@ import threading
 from collections import deque
 from typing import Callable, Deque, Optional, Tuple
 
-from agent.config import Config
+from src.agent.config import Config
 
 
 TelemetryRow = Tuple[int, int, int, int, float, str]

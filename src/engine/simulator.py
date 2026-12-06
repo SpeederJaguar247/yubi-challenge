@@ -70,6 +70,8 @@ class RunMetrics:
     naive_mtm_pnl_ticks: float
     naive_inventory: int
     final_mid_ticks: float
+    rejected_actions: int = 0
+    bot_errors: int = 0
 
 class MonotonicIdSource:
     """Single global monotonic order_id issuer shared by simulator and agent."""
@@ -184,6 +186,8 @@ class Simulator:
         self.agent_fills_count: int = 0
         self.agent_messages: int = 0
         self.agent_breaches: int = 0
+        self.rejected_actions: int = 0
+        self.bot_errors: int = 0
         self.last_mid_ticks: float = float(sim_params.initial_fv_ticks)
 
     # ------------------------------------------------------------------
@@ -286,13 +290,19 @@ class Simulator:
             qty=act.qty,
             ts_tick=tick,
         )
-        fills = self.lob.submit(lob_order)
+        try:
+            fills = self.lob.submit(lob_order)
+        except ValueError:
+            self._order_owner.pop(oid, None)
+            self.bot_errors += 1
+            return
         if act.order_type is LobOrderType.GTC:
             filled_qty = sum(f.qty for f in fills)
             rem_qty = act.qty - filled_qty
             if rem_qty > _ROUND_TOL and oid in self.lob._live:
                 bot.register_resting(oid, act.side, act.price, rem_qty)
         self._route_fills(fills)
+
     def _execute_agent_action(self, act: Action, tick: int) -> None:
         aid = self.agent.owner_id
         self.agent_messages += 1
@@ -301,13 +311,17 @@ class Simulator:
                 if self._order_owner.get(act.oid) != aid:
                     self.agent_breaches += 1
                     return
-                self.lob.cancel(act.oid)
+                if not self.lob.cancel(act.oid):
+                    self.rejected_actions += 1
             elif isinstance(act, Amend):
                 if self._order_owner.get(act.oid) != aid:
                     self.agent_breaches += 1
                     return
+                if act.oid not in self.lob._live:
+                    self.rejected_actions += 1
+                    return
                 if not self.lob.reduce(act.oid, float(act.new_qty)):
-                    self.agent_breaches += 1
+                    self.rejected_actions += 1
             elif isinstance(act, Place):
                 o = act.order
                 if not (isinstance(o, Order) and isinstance(o.side, Side) and isinstance(o.tif, TIF)
@@ -416,4 +430,6 @@ class Simulator:
             naive_mtm_pnl_ticks=naive_mtm,
             naive_inventory=naive_inv,
             final_mid_ticks=self.last_mid_ticks,
+            rejected_actions=self.rejected_actions,
+            bot_errors=self.bot_errors,
         )

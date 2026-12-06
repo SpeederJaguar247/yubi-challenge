@@ -422,7 +422,7 @@ class ShieldedAgent:
     def shield(self) -> InvariantShield:
         return self._shield
 
-        def on_tick(
+    def on_tick(
         self,
         snap: Snapshot,
         own_fills: Sequence[Fill],

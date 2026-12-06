@@ -1,7 +1,7 @@
 """CP4 telemetry tests."""
 from __future__ import annotations
 
-from telemetry import TelemetryRing
+from src.telemetry import TelemetryRing
 
 
 def test_ring_stores_raw_rows_and_caps() -> None:

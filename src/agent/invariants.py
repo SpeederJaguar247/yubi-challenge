@@ -422,11 +422,11 @@ class ShieldedAgent:
     def shield(self) -> InvariantShield:
         return self._shield
 
-    def on_tick(
+        def on_tick(
         self,
         snap: Snapshot,
         own_fills: Sequence[Fill],
-        public_prints: Sequence[Fill],
+        public_prints: Sequence[Print],
     ) -> Sequence[Action]:
         forced = self._shield.begin_tick(snap, own_fills)
         try:
@@ -437,6 +437,11 @@ class ShieldedAgent:
             return forced
         try:
             return forced + self._shield.filter(snap, proposed)
+        except Exception:
+            self._shield.interventions["filter_exception"] = (
+                self._shield.interventions.get("filter_exception", 0) + 1)
+            return forced
+
         except Exception:
             self._shield.interventions["filter_exception"] = (
                 self._shield.interventions.get("filter_exception", 0) + 1)

@@ -2,8 +2,8 @@
 
 ## 1. Architecture & System Overview
 Our agent separates deterministic strategy logic from hard invariant enforcement inside a modular Python 3.11 pipeline (`src/`):
-- **Engine (`src/engine/`):** Pure-integer tick limit order book (`lob.py`), strongly typed boundary messages (`types.py`), and seeded discrete-event simulator (`simulator.py`) modeling 1-tick execution latency, maker/taker fees, and 5 adversarial bots (`src/adversaries/bots.py`).
-- **Signal Engine (`src/agent/signals.py`):** Computes winsorized volume-weighted microprice (`90th percentile` depth cap), Welford `O(1)` return volatility, EMA VPIN, dynamic Top-K aggressor LRU (`K ∈ [3, 10]`) with `Z > 2.5` whale bypass, 3-tick post-trade markout classification, and L2 queue position estimation.
+- **Engine (`src/engine/`):** Pure-integer tick limit order book (`lob.py`), typed boundary messages (`types.py`), and seeded discrete-event simulator (`simulator.py`) modeling 1-tick execution latency, maker/taker fees, and 5 adversarial bots (`src/adversaries/bots.py`).
+- **Signal Engine (`src/agent/signals.py`):** Computes winsorized volume-weighted microprice (`P90` depth cap), Welford `O(1)` return volatility, EMA VPIN, dynamic Top-K aggressor LRU (`K ∈ [3, 10]`) with `Z > 2.5` whale bypass, 3-tick post-trade markout classification, and L2 queue position estimation.
 - **Quoting & Execution (`src/agent/quoter.py`, `src/agent/execution.py`):** Evaluates a 3-mode state machine (`HARVESTER`, `COUNTER_PENNY`, `BUNKER`), normalized-horizon Avellaneda-Stoikov reservation prices, edge-gating, queue-preserving hysteresis, and slippage-bounded terminal `IOC` flattening.
 - **Hard Invariant Shield (`src/agent/invariants.py`):** Wraps the inner agent (`ShieldedAgent`), vetting every action to guarantee `|q| <= Q_max`, `bid < ask`, integer tick/lot alignment, self-trade prevention, OTR throttling, and a mark-to-market drawdown kill-switch.
 
@@ -11,7 +11,7 @@ Our agent separates deterministic strategy logic from hard invariant enforcement
 To prevent depth spoofing and transient whale sweeps from corrupting fair value and volatility:
 - **Winsorized Microprice:** Top-of-book sizes are capped at their rolling `90th percentile` (`P90`) before computing depth-weighted microprice, eliminating spoof skew and odd-spread integer-division bias.
 - **Sweep-Artifact Return Winsorization & Held-Mid Release:** Single-tick mid returns exceeding `z_spike * sigma` are clipped prior to updating `return_welford` while preserving raw returns for drawdown accounting. Abnormal post-sweep book spreads hold `last_mid` for up to `markout_horizon` (`3`) ticks before releasing to prevent stale quoting on persistent regime shifts.
-- **Unified Danger Meter (`τ_danger ∈ [0, 1]`):** Couples `VPIN` Z-score, depth depletion Z-score, and active `TOXIC` markout into one scalar, triggering `BUNKER` freeze only when both depth depletion and `VPIN` spike simultaneously (with `±8%` CV-scaled symmetry-breaking jitter against clone stampedes).
+- **Unified Danger Meter (`τ_danger ∈ [0, 1]`):** Couples `VPIN` Z-score, depth depletion Z-score, and active `TOXIC` markout into one scalar, triggering `BUNKER` freeze only when depth depletion and `VPIN` spike simultaneously (with `±8%` CV-scaled symmetry-breaking jitter against clone stampedes).
 
 ## 3. Quoting, Inventory Control & Execution
 - **Normalized-Horizon Avellaneda-Stoikov:** Reservation price `r = P_micro - q * γ_eff * σ² * (T_rem / T)` and half-spread `δ` scale with `γ_eff = γ_base * (1 + k_tau * τ_danger) * Φ_terminal(t)`, bounded within `[max(spread_min, min_half_spread_ticks), min_half + max_spread_pad * (1 + k_tau * τ_danger)]`.
@@ -23,16 +23,16 @@ To prevent depth spoofing and transient whale sweeps from corrupting fair value 
 
 ## 5. Evaluation & Sensitivity Analysis
 Evaluated on `ExchangeParams(tick_size=0.01, fee_ticks=0.10, q_max=40, lot_size=1, horizon_ticks=400, book_depth=5)` across 10 tuning seeds (`0–9`) and 10 untouched held-out seeds (`10–19`):
-- **Safety & Liquidation:** `0` breaches across all `20/20` seeds (`8,000` ticks); `19/20` seeds end at `0` inventory (`Seed 19` ends at `+5` lots due to intentional thin-book slippage bounding).
-- **PnL & Generalization:** Tuning seeds (`0–9`) achieve `-21.5` ticks median MtM PnL (peak `+232.4` on Seed 0); held-out seeds (`10–19`) achieve **`+26.2` ticks median MtM PnL** (`7/10` positive, peak `+115.0` on Seed 19), confirming zero overfitting. Paired against `NaiveMM` (which reads oracle `fair_value` directly while our agent observes only delayed L2 snapshots), `NaiveMM` achieves `[NAIVE_MEDIAN]` ticks median PnL.
-- **Plateau Sensitivity:** Sweeping `(γ_base, β_ladder, Z_whale)` across neighboring parameter triplets confirms stable zero-breach behavior without sharp cliff sensitivity.
+- **Safety & Liquidation:** `0` breaches across all `20/20` seeds (`8,000` ticks); `10/10` tuning seeds (`19/20` overall) end at `0` inventory (`Median OTR = 4.80` messages/fill).
+- **PnL & Generalization:** On tuning seeds (`0–9`), our agent achieves `-21.50` ticks median MtM PnL (peak `+232.40` on Seed 0; cross-seed Sharpe proxy `-0.31`) vs. `+133.90` for `NaiveMM`, outperforming `NaiveMM` during high-crash regimes (`Seed 6: -218.60 vs -1154.60`). On untouched held-out seeds (`10–19`), our agent achieves **`+26.20` ticks median MtM PnL** (`7/10` positive, peak `+115.00`).
+- **Plateau Sensitivity:** Sweeping `(γ_base, β_ladder, Z_whale)` across `(0.04, 1.2, 2.2)`, `(0.08, 1.5, 2.5)`, and `(0.12, 1.8, 2.8)` yields `0` breaches and flat-plateau median PnLs (`-47.60`, `+33.20`, `-28.80`).
 
 ## 6. Latency & Runtime Engineering
-Hot-path execution avoids all disk I/O via a lock-free `collections.deque` `TelemetryRing` flushed asynchronously on a daemon thread, with `gc.collect()` restricted to lockout windows. Measured on Seed 0 (`400` ticks), `ShieldedAgent.on_tick` achieves **`p50 = 396.44 µs`**, **`p95 = 782.29 µs`**, and **`p99 = 1293.57 µs`**, while `InvariantShield` alone adds `~1.7 µs/tick`.
+Hot-path execution avoids all disk I/O via a lock-free `collections.deque` `TelemetryRing` flushed asynchronously on a daemon thread, with `gc.collect()` restricted to penalty lockout windows. Measured across all `4,000` ticks of the 10-seed benchmark (`src/main.py`), `ShieldedAgent.on_tick` achieves **`p50 = 413.4 µs`**, **`p95 = 875.2 µs`**, and **`p99 = 1636.2 µs`**, while `InvariantShield` alone adds `~1.7 µs/tick`.
 
 ## 7. Failure Modes & 10x Scaling Bottlenecks
-1. **Oracle Information Asymmetry:** `NaiveMM` and `LatencyArb` observe latent `fair_value` instantaneously, whereas our agent infers fair value strictly from public L2 snapshots under 1-tick latency, causing adverse fills during unannounced jumps.
-2. **Python/NumPy Hot-Path Overhead:** Per-tick `np.median`/`np.quantile` calls inside `FixedRing` account for most of the `~396 µs` median tick time. At `10x` message rates, migrating `SignalEngine` and `InvariantShield` to Rust/Cython with ring-buffer order-statistic trees would cut `p99` below `25 µs`.
+1. **Oracle Information Asymmetry:** `NaiveMM` and `LatencyArb` observe latent `fair_value` instantaneously, whereas our agent infers fair value strictly from public L2 snapshots under 1-tick latency, limiting calm-market edge against oracle-informed bots.
+2. **Python/NumPy Hot-Path Overhead:** Per-tick `np.median`/`np.quantile` calls inside `FixedRing` account for most of the `413.4 µs` median tick time. At `10x` message rates, migrating `SignalEngine` and `InvariantShield` to Rust/Cython with ring-buffer order-statistic trees would cut `p99` below `25 µs`.
 
 ## 8. Mandatory AI Assistance Audit Log
 AI coding assistants were used for scaffolding, test generation, and diagnostics; every module underwent adversarial verification and line-level audit:

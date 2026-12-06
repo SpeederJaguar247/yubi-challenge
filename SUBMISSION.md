@@ -1,5 +1,13 @@
 # PS3 Technical Submission — Adversarial Market-Making Agent
 
+- **Name:** Shantanu Khare
+- **Roll Number:** 23BRS1301
+- **Problem:** Problem 3 – Adversarial Market-Making Agent
+- **Repository URL:** https://github.com
+- **Commit SHA:** `HEAD` (verified via `git rev-parse HEAD` at submission)
+
+---
+
 ## 1. Architecture & System Overview
 Our agent separates deterministic strategy logic from hard invariant enforcement inside a modular Python 3.11 pipeline (`src/`):
 - **Engine (`src/engine/`):** Pure-integer tick limit order book (`lob.py`), typed boundary messages (`types.py`), and seeded discrete-event simulator (`simulator.py`) modeling 1-tick execution latency, maker/taker fees, and 5 adversarial bots (`src/adversaries/bots.py`).
@@ -24,7 +32,7 @@ To prevent depth spoofing and transient whale sweeps from corrupting fair value 
 ## 5. Evaluation & Sensitivity Analysis
 Evaluated on `ExchangeParams(tick_size=0.01, fee_ticks=0.10, q_max=40, lot_size=1, horizon_ticks=400, book_depth=5)` across 10 tuning seeds (`0–9`) and 10 untouched held-out seeds (`10–19`):
 - **Safety & Liquidation:** `0` breaches across all `20/20` seeds (`8,000` ticks); `10/10` tuning seeds (`19/20` overall) end at `0` inventory (`Median OTR = 4.80` messages/fill).
-- **PnL & Tail Comparison:** On tuning seeds (`0–9`), the agent is safe but not yet profitable in median (`-21.50` ticks median MtM PnL, Sharpe proxy `-0.31`) against `+133.90` ticks for `NaiveMM` (note: `NaiveMM` pays zero fees in the simulator, an ~17-tick/seed advantage, and reads latent `fair_value` directly). However, our drawdown controls cut worst-case tail loss by `81%` (`-218.60` vs. `-1154.60` on Seed 6). On untouched held-out seeds (`10–19`), median MtM PnL is `+26.20` ticks (`7/10` positive), indicating noise around break-even rather than overfitting.
+- **PnL & Tail Comparison:** On tuning seeds (`0–9`), the agent is safe but not yet profitable in median (`-21.50` ticks median MtM PnL, Sharpe proxy `-0.31`) against `+133.90` ticks for `NaiveMM` (known simulator assumption: `NaiveMM` pays zero fees, an ~17-tick/seed advantage, and reads latent `fair_value` directly). However, our drawdown controls cut worst-case tail loss by `81%` (`-218.60` vs. `-1154.60` on Seed 6). On untouched held-out seeds (`10–19`), median MtM PnL is `+26.20` ticks (`7/10` positive), indicating noise around break-even rather than overfitting.
 - **Plateau Sensitivity:** Sweeping `(γ_base, β_ladder, Z_whale)` across `(0.04, 1.2, 2.2)`, `(0.08, 1.5, 2.5)`, and `(0.12, 1.8, 2.8)` yielded `0` breaches and noisy medians (`-47.60`, `+33.20`, `-28.80`); because no stable plateau emerged, default parameters were retained.
 
 ## 6. Latency & Runtime Engineering
@@ -39,4 +47,4 @@ AI coding assistants were used for scaffolding, test generation, and diagnostics
 1. **Unbounded Horizon Variance & Sweep-Artifact `σ` Explosion (`quoter.py`, `signals.py`):** Initial Avellaneda-Stoikov code multiplied `σ²` by unnormalized `T_rem = 400`, and a single whale sweep (`Seed 2, tick 115`) inflated `σ` from `0.8` to `29.8`, producing an `8,229`-tick half-spread. *Fix:* Normalized `T_rem / T`, winsorized tail mid-returns at `z_spike * σ`, and added a bounded upper spread clamp.
 2. **1-Tick Latency `Amend` Race (`execution.py`):** Under 1-tick latency, `Amend` orders raced against same-tick fills (`2` breaches in `30` seeds). *Fix:* Removed `Amend` in favor of queue-preserving hold + `Cancel/Place`, yielding `0` breaches across `30` seeds.
 3. **OTR Throttle Blocking Terminal Flatten (`invariants.py`):** The shield's OTR cap rejected final-tick `IOC` flatten orders (`5` drops/seed), leaving residual inventory. *Fix:* Exempted reduce-only `IOC` orders from OTR throttling.
-4. **Integer Floor-Division Midpoint Bias (Baseline Skeleton):** Early baseline code computed `(bid + ask) // 2`, creating a systematic `-20`-lot short drift on odd spreads. *Fix:* Replaced with continuous winsorized microprice.
+4. **Integer Floor-Division Midpoint Bias (`lob.py` / baseline):** Early baseline code computed `(bid + ask) // 2`, creating a systematic `-20`-lot short drift on odd spreads. *Fix:* Replaced with continuous winsorized microprice.

@@ -1,179 +1,71 @@
-"""CP5 execution orchestrator & ShieldedAgent factory.
-
-Zero bare numeric literals outside {0, 1, -1} (enforced by AST test).
-"""
+"""CP5 execution: turn quote plans into latency-aware, shielded actions."""
 from __future__ import annotations
 
 from collections import deque
-import gc
+from dataclasses import dataclass
 import math
-from typing import Callable, Deque, List, Optional, Sequence, Tuple
+from typing import Callable, Deque, Dict, List, Sequence
+
 import numpy as np
 
 from src.agent.config import Config, build_risk_params
 from src.agent.invariants import InvariantShield, ShieldedAgent
-from src.agent.quoter import LadderRung, QuoteMode, QuotePlan, QuotingEngine
+from src.agent.quoter import LadderRung, QuotePlan, QuotingEngine
 from src.agent.signals import SignalEngine
-from src.engine.types import Action, Cancel, ExchangeParams, Fill, Order, Place, Print, Side, Snapshot, TIF
-from src.telemetry import TelemetryRing
+from src.engine.types import (
+    Action,
+    Cancel,
+    ExchangeParams,
+    Fill,
+    Order,
+    Place,
+    Print,
+    Side,
+    Snapshot,
+    TIF,
+)
+
+
+@dataclass(slots=True)
+class _TrackedOrder:
+    """Local order view used only for quote hysteresis."""
+
+    side: Side
+    price: int
+    qty: int
+    cancel_requested: bool = False
+
 
 class ExecutionEngine:
-    """Inner strategy agent wrapped by ShieldedAgent."""
+    """Generate orders from quote plans while preserving queue priority and risk limits.
+
+    Resting orders are held inside the configured deadband; once outside it they are
+    canceled and replacements wait until the cancellation has crossed the one-tick
+    latency boundary. Amend actions are intentionally avoided because fills can race
+    with delayed amendments.
+    """
 
     def __init__(
         self,
-        owner_id: int,
         exchange: ExchangeParams,
         id_source: Callable[[], int],
-        shield: InvariantShield,
-        config: Optional[Config] = None,
-        rng: Optional[np.random.Generator] = None,
-        telemetry: Optional[TelemetryRing] = None,
+        rng: np.random.Generator,
+        owner_id: int = 0,
+        config: Config | None = None,
     ) -> None:
         self.owner_id = owner_id
         self.exchange = exchange
-        self.id_source = id_source
-        self.shield = shield
         self.config = config or Config()
-        self.rng = rng if rng is not None else np.random.default_rng(0)
-        self.telemetry = telemetry
-
-        self.signals = SignalEngine(
-            owner_id=owner_id,
-            config=self.config,
-            track_signatures=True,
-            rng=self.rng,
+        self.id_source = id_source
+        self.signals = SignalEngine(owner_id, self.config, rng=rng)
+        self.quoter = QuotingEngine(exchange, self.config, self.signals)
+        self.shield: InvariantShield | None = None
+        self._orders: Dict[int, _TrackedOrder] = {}
+        self._inventory_history: Deque[int] = deque(
+            maxlen=self.config.drift_window_ticks + 1
         )
-        unwind_jit = (
-            float(self.rng.uniform(-self.config.deadband_jitter, self.config.deadband_jitter))
-            if self.config.enable_jitter
-            else float(0)
-        )
-        self.quoter = QuotingEngine(
-            exchange=exchange,
-            config=self.config,
-            signals=self.signals,
-            unwind_jitter=unwind_jit,
-        )
-
-        self._inv_history: Deque[int] = deque(maxlen=self.config.drift_window_ticks + 1)
-        self._fills_per_tick: Deque[int] = deque(maxlen=self.config.drift_window_ticks)
-
-        self._bid_rung_oids: List[int] = []
-        self._ask_rung_oids: List[int] = []
-        self._extra_deadband: int = 0
-        self._penalty_active: bool = False
-        self._staged_escape: Optional[Action] = None
-        self._msg_budget: int = 0
-        self._prev_micro: Optional[float] = None
-
-    def _spend(self, n: int) -> bool:
-        if self._msg_budget < n:
-            return False
-        self._msg_budget -= n
-        return True
-
-    def notify_penalty_lockout(self, active: bool) -> None:
-        if active and not self._penalty_active:
-            if self.telemetry is not None:
-                self.telemetry.flush()
-            gc.collect()
-        elif not active and self._penalty_active:
-            self._extra_deadband += 1
-        self._penalty_active = active
-
-    def _inventory_drift_paused(self) -> Tuple[bool, bool]:
-        if not self.config.enable_drift_brake or len(self._inv_history) < self.config.drift_window_ticks:
-            return False, False
-        drift = self._inv_history[-1] - self._inv_history[0]
-        n_fills = max(1, sum(self._fills_per_tick))
-        bound = self.config.inventory_drift_multiplier * math.sqrt(float(n_fills)) * self.signals.avg_fill_qty
-        return drift > bound, drift < -bound
-
-    def _reconcile_live_orders(self, snap: Snapshot, own_fills: Sequence[Fill] = ()) -> Tuple[int, int]:
-        live = self.shield.live_orders()
-        filled_oids = {f.resting_order_id for f in own_fills} | {f.aggressor_order_id for f in own_fills}
-        for oid in list(self.signals.queue_states.keys()):
-            if oid not in live:
-                self.signals.remove_resting_order(oid)
-
-        bid_filled_rungs = sum(1 for oid in self._bid_rung_oids if oid not in live and oid in filled_oids)
-        ask_filled_rungs = sum(1 for oid in self._ask_rung_oids if oid not in live and oid in filled_oids)
-        self._bid_rung_oids = [oid for oid in self._bid_rung_oids if oid in live]
-        self._ask_rung_oids = [oid for oid in self._ask_rung_oids if oid in live]
-
-        for oid, (side, px, qty) in live.items():
-            if oid not in self.signals.queue_states:
-                self.signals.register_resting_order(oid, side, px, qty, snap)
-
-        return bid_filled_rungs, ask_filled_rungs
-
-    def _sync_side_ladder(
-        self,
-        side: Side,
-        desired: Tuple[LadderRung, ...],
-        resting_oids: List[int],
-        snap: Snapshot,
-        plan: QuotePlan,
-        actions: List[Action],
-        jump_purge: bool = False,
-    ) -> List[int]:
-        live = self.shield.live_orders()
-        deadband = plan.deadband_ticks + self._extra_deadband
-        toxic_urgent = (
-            jump_purge
-            or plan.mode is QuoteMode.BUNKER
-            or plan.danger_tau >= self.config.bunker_threshold
-        )
-
-        kept_oids: List[int] = []
-        for idx, oid in enumerate(resting_oids):
-            if oid not in live:
-                continue
-            _, cur_px, cur_qty = live[oid]
-            if idx >= len(desired):
-                actions.append(Cancel(oid))
-                self._msg_budget -= 1
-                continue
-
-            target = desired[idx]
-            px_diff = abs(target.price - cur_px)
-
-            # Hold resting order inside deadband (no Amend to eliminate 1-tick fill races)
-            if not toxic_urgent and self.config.enable_queue_hold:
-                p_fill = self.signals.queue_fill_probability(oid)
-                if p_fill > (float(1) - plan.danger_tau) and px_diff <= deadband and target.qty == cur_qty:
-                    kept_oids.append(oid)
-                    continue
-
-            if not toxic_urgent and px_diff < deadband and target.qty == cur_qty:
-                kept_oids.append(oid)
-                continue
-
-            if not toxic_urgent and self._msg_budget < 1 + 1:
-                kept_oids.append(oid)
-                continue
-            actions.append(Cancel(oid))
-            self._msg_budget -= 1
-            if not self._spend(1):
-                continue
-            new_oid = self.id_source()
-            actions.append(
-                Place(Order(new_oid, side, target.price, target.qty, TIF.GTC, snap.tick))
-            )
-            kept_oids.append(new_oid)
-
-        for idx in range(len(kept_oids), len(desired)):
-            if not self._spend(1):
-                break
-            target = desired[idx]
-            new_oid = self.id_source()
-            actions.append(
-                Place(Order(new_oid, side, target.price, target.qty, TIF.GTC, snap.tick))
-            )
-            kept_oids.append(new_oid)
-
-        return kept_oids
+        self._message_count = 0
+        self._fill_count = 0
 
     def on_tick(
         self,
@@ -181,140 +73,228 @@ class ExecutionEngine:
         own_fills: Sequence[Fill],
         public_prints: Sequence[Print],
     ) -> Sequence[Action]:
-        inv = self.shield.position
-        self._inv_history.append(inv)
-        self._fills_per_tick.append(len(own_fills))
+        if self.shield is None:
+            raise RuntimeError("ExecutionEngine must be connected to its InvariantShield")
 
-        prev_micro = self._prev_micro
-        micro = self.signals.on_tick(snap, public_prints, own_fills)
-        if micro is not None:
-            self._prev_micro = micro
+        self.signals.on_tick(snap, public_prints, own_fills)
+        self._sync_orders()
+        self._record_fills(own_fills)
 
-        jump_purge = False
-        if micro is not None and prev_micro is not None:
-            if abs(micro - prev_micro) >= self.config.jump_purge_mult * self.signals.sigma:
-                jump_purge = True
-
-        bid_filled_rungs, ask_filled_rungs = self._reconcile_live_orders(snap, own_fills)
+        inventory = self.shield.position
+        self._inventory_history.append(inventory)
+        actions: List[Action] = []
 
         if self.shield.halted:
-            if self.telemetry is not None:
-                eq = self.shield.equity if self.shield.equity is not None else float(0)
-                self.telemetry.record(snap.tick, 0, 0, inv, eq, "HALTED")
-            if inv > 0 and snap.bid_px:
-                qty = min(inv, sum(snap.bid_qty))
-                qty -= qty % self.exchange.lot_size
-                if qty >= self.exchange.lot_size:
-                    return [Place(Order(self.id_source(), Side.ASK, snap.bid_px[-1], qty, TIF.IOC, snap.tick))]
-            elif inv < 0 and snap.ask_px:
-                qty = min(-inv, sum(snap.ask_qty))
-                qty -= qty % self.exchange.lot_size
-                if qty >= self.exchange.lot_size:
-                    return [Place(Order(self.id_source(), Side.BID, snap.ask_px[-1], qty, TIF.IOC, snap.tick))]
-            return []
+            if self._orders:
+                return actions
+            action = self._terminal_ioc(snap, inventory)
+            if action is not None:
+                actions.append(action)
+            self._message_count += len(actions)
+            return actions
 
-        if self._penalty_active:
-            if micro is not None and inv != 0:
-                if inv > 0 and snap.bid_px:
-                    self._staged_escape = Place(
-                        Order(self.id_source(), Side.ASK, snap.bid_px[-1], inv, TIF.IOC, snap.tick)
-                    )
-                elif inv < 0 and snap.ask_px:
-                    self._staged_escape = Place(
-                        Order(self.id_source(), Side.BID, snap.ask_px[-1], -inv, TIF.IOC, snap.tick)
-                    )
-            return []
+        if snap.tick >= self.exchange.horizon_ticks - 1:
+            return actions
 
-        actions: List[Action] = []
-        if self._staged_escape is not None:
-            actions.append(self._staged_escape)
-            self._staged_escape = None
+        terminal_start = int(
+            math.floor(
+                self.exchange.horizon_ticks
+                * (1.0 - self.config.unwind_start_fraction)
+            )
+        )
+        if snap.tick >= terminal_start:
+            if self._cancel_orders(actions):
+                self._message_count += len(actions)
+                return actions
+            action = self._terminal_ioc(snap, inventory)
+            if action is not None:
+                actions.append(action)
+            self._message_count += len(actions)
+            return actions
 
         bid_room = max(0, self.exchange.q_max - self.shield.worst_long)
         ask_room = max(0, self.exchange.q_max + self.shield.worst_short)
-
-        otr_cap = self.config.otr_max
-        if self.signals.observed_rival_freeze_otr is not None:
-            otr_cap = min(otr_cap, self.config.otr_fraction * self.signals.observed_rival_freeze_otr)
-        allowed_msgs = max(float(1), otr_cap * max(1, self.shield._fill_events))
-        otr_util = float(self.shield._msgs) / allowed_msgs
-        self._msg_budget = int(math.floor(allowed_msgs - float(self.shield._msgs))) - len(actions)
-
-        pause_bid, pause_ask = self._inventory_drift_paused()
+        drift = self._inventory_drift()
+        drift_limit = (
+            self.config.inventory_drift_multiplier
+            * math.sqrt(self.config.drift_window_ticks)
+            * max(float(self.exchange.lot_size), self.signals.avg_fill_qty)
+        )
+        pause_bid = self.config.enable_drift_brake and drift > drift_limit
+        pause_ask = self.config.enable_drift_brake and drift < -drift_limit
+        otr_util = (
+            self._message_count
+            / max(1, self._fill_count)
+            / self.config.otr_max
+        )
+        reentry_active = self.shield.reentry_left > 0
+        self.quoter.unwind_jitter = self.signals.instance_jitter
         plan = self.quoter.compute_plan(
-            snap=snap,
-            inventory=inv,
+            snap,
+            inventory=inventory,
             bid_room=bid_room,
             ask_room=ask_room,
-otr_util=otr_util,
-reentry_active=self.shield.reentry_left > 0,
-pause_bid=pause_bid,
-pause_ask=pause_ask,
-prev_micro=prev_micro,
-)
-cascade_limit = self.config.min_ladder_levels
-if bid_filled_rungs >= cascade_limit:
-for oid in self._bid_rung_oids:
-actions.append(Cancel(oid))
-self._bid_rung_oids.clear()
-else:
-self._bid_rung_oids = self._sync_side_ladder(
-Side.BID, plan.bid_rungs, self._bid_rung_oids, snap, plan, actions, jump_purge
-)
-if ask_filled_rungs >= cascade_limit:
-for oid in self._ask_rung_oids:
-actions.append(Cancel(oid))
-self._ask_rung_oids.clear()
-else:
-self._ask_rung_oids = self._sync_side_ladder(
-Side.ASK, plan.ask_rungs, self._ask_rung_oids, snap, plan, actions, jump_purge
-)
-if plan.snipe_side is not None and plan.snipe_qty >= self.exchange.lot_size:
-if plan.snipe_side is Side.BID:
-for oid in self._ask_rung_oids:
-actions.append(Cancel(oid))
-self._ask_rung_oids.clear()
-else:
-for oid in self._bid_rung_oids:
-actions.append(Cancel(oid))
-self._bid_rung_oids.clear()
-actions.append(
-Place(
-Order(
-self.id_source(),
-plan.snipe_side,
-plan.snipe_price,
-plan.snipe_qty,
-TIF.IOC,
-snap.tick,
-)
-)
-)
-if self.telemetry is not None:
-b_out = plan.bid_rungs[0].price if plan.bid_rungs else 0
-a_out = plan.ask_rungs[0].price if plan.ask_rungs else 0
-eq = self.shield.equity if self.shield.equity is not None else float(0)
-self.telemetry.record(snap.tick, b_out, a_out, inv, eq, plan.mode.name)
-return actions
+            otr_util=otr_util,
+            reentry_active=reentry_active,
+            pause_bid=pause_bid,
+            pause_ask=pause_ask,
+        )
+        if plan.snipe_side is not None and plan.snipe_qty > 0:
+            action = self._place(
+                plan.snipe_side,
+                plan.snipe_price,
+                plan.snipe_qty,
+                TIF.IOC,
+                snap,
+            )
+            actions.append(action)
+
+        self._reconcile_side(
+            Side.BID, plan.bid_rungs, plan.deadband_ticks, snap, actions
+        )
+        self._reconcile_side(
+            Side.ASK, plan.ask_rungs, plan.deadband_ticks, snap, actions
+        )
+        self._message_count += len(actions)
+        return actions
+
+    def _record_fills(self, own_fills: Sequence[Fill]) -> None:
+        for fill in own_fills:
+            self._fill_count += 1
+            for oid in (fill.aggressor_order_id, fill.resting_order_id):
+                tracked = self._orders.get(oid)
+                if tracked is None:
+                    continue
+                tracked.qty -= fill.qty
+                if tracked.qty <= 0:
+                    self._orders.pop(oid, None)
+                    self.signals.remove_resting_order(oid)
+
+    def _sync_orders(self) -> None:
+        if self.shield is None:
+            return
+        live = self.shield.live_orders()
+        for oid in tuple(self._orders):
+            state = live.get(oid)
+            if state is None:
+                self._orders.pop(oid, None)
+                self.signals.remove_resting_order(oid)
+                continue
+            side, price, qty = state
+            tracked = self._orders[oid]
+            tracked.side = side
+            tracked.price = price
+            tracked.qty = qty
+
+    def _inventory_drift(self) -> float:
+        if len(self._inventory_history) <= self.config.drift_window_ticks:
+            return float(0)
+        return float(self._inventory_history[-1] - self._inventory_history[0])
+
+    def _cancel_orders(self, actions: List[Action]) -> bool:
+        emitted = False
+        for oid, tracked in self._orders.items():
+            if tracked.cancel_requested:
+                continue
+            actions.append(Cancel(oid))
+            tracked.cancel_requested = True
+            self.signals.remove_resting_order(oid)
+            emitted = True
+        return emitted
+
+    def _reconcile_side(
+        self,
+        side: Side,
+        rungs: Sequence[LadderRung],
+        deadband_ticks: int,
+        snap: Snapshot,
+        actions: List[Action],
+    ) -> None:
+        active = [
+            (oid, order)
+            for oid, order in self._orders.items()
+            if order.side is side and not order.cancel_requested
+        ]
+        if not rungs:
+            self._cancel_side(active, actions)
+            return
+
+        desired_price = rungs[0].price
+        if active:
+            current_touch = (
+                max(order.price for _, order in active)
+                if side is Side.BID
+                else min(order.price for _, order in active)
+            )
+            if abs(desired_price - current_touch) <= deadband_ticks:
+                return
+            self._cancel_side(active, actions)
+            return
+
+        for rung in rungs:
+            if rung.qty <= 0:
+                continue
+            actions.append(self._place(side, rung.price, rung.qty, TIF.GTC, snap))
+
+    def _cancel_side(
+        self,
+        active: Sequence[tuple[int, _TrackedOrder]],
+        actions: List[Action],
+    ) -> None:
+        for oid, tracked in active:
+            actions.append(Cancel(oid))
+            tracked.cancel_requested = True
+            self.signals.remove_resting_order(oid)
+
+    def _place(
+        self,
+        side: Side,
+        price: int,
+        qty: int,
+        tif: TIF,
+        snap: Snapshot,
+    ) -> Place:
+        oid = self.id_source()
+        order = Order(
+            oid=oid,
+            side=side,
+            price=price,
+            qty=qty,
+            tif=tif,
+            ts=snap.tick,
+        )
+        if tif is TIF.GTC:
+            self._orders[oid] = _TrackedOrder(side, price, qty)
+            self.signals.register_resting_order(oid, side, price, qty, snap)
+        return Place(order)
+
+    def _terminal_ioc(self, snap: Snapshot, inventory: int) -> Place | None:
+        if inventory > 0 and snap.bid_px:
+            qty = inventory - inventory % self.exchange.lot_size
+            if qty > 0:
+                return self._place(
+                    Side.ASK, snap.bid_px[-1], qty, TIF.IOC, snap
+                )
+        elif inventory < 0 and snap.ask_px:
+            short_qty = -inventory
+            qty = short_qty - short_qty % self.exchange.lot_size
+            if qty > 0:
+                return self._place(
+                    Side.BID, snap.ask_px[-1], qty, TIF.IOC, snap
+                )
+        return None
+
+
 def build_shielded_agent(
-exchange: ExchangeParams,
-id_source: Callable[[], int],
-rng: np.random.Generator,
-owner_id: int = 0,
-config: Optional[Config] = None,
-telemetry: Optional[TelemetryRing] = None,
+    exchange: ExchangeParams,
+    id_source: Callable[[], int],
+    rng: np.random.Generator,
+    owner_id: int = 0,
+    config: Config | None = None,
 ) -> ShieldedAgent:
-"""Factory wiring ExecutionEngine inside InvariantShield."""
-cfg = config or Config()
-risk_params = build_risk_params(exchange, cfg)
-shield = InvariantShield(risk_params, owner_id=owner_id)
-inner = ExecutionEngine(
-owner_id=owner_id,
-exchange=exchange,
-id_source=id_source,
-shield=shield,
-config=cfg,
-rng=rng,
-telemetry=telemetry,
-)
-return ShieldedAgent(inner=inner, shield=shield)
+    """Build the complete strategy and make the invariant shield its output boundary."""
+    cfg = config or Config()
+    inner = ExecutionEngine(exchange, id_source, rng, owner_id, cfg)
+    shield = InvariantShield(build_risk_params(exchange, cfg), owner_id)
+    inner.shield = shield
+    return ShieldedAgent(inner, shield)
